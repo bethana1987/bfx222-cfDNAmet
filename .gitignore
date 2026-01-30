@@ -1,0 +1,25 @@
+# Data / results (do not commit)
+data/
+results/
+resources/genome/
+.snakemake/
+.ncbi/
+
+# Large bio files
+*.fastq
+*.fq
+*.fastq.gz
+*.fq.gz
+*.bam
+*.sam
+*.cram
+*.bai
+*.vcf
+*.vcf.gz
+*.bedGraph
+*.bedGraph.gz
+*.cov
+*.cov.gz
+
+# Logs
+*.log

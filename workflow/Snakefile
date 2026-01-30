@@ -1,0 +1,193 @@
+import pandas as pd
+from pathlib import Path
+import yaml
+
+# Snakemake expone 'workflow.basedir' (directorio del Snakefile)
+WORKFLOW_DIR = Path(workflow.basedir)
+PROJECT_ROOT = WORKFLOW_DIR.parent  # sube de /workflow a la raíz del repo
+
+CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
+SAMPLESHEET = PROJECT_ROOT / "config" / "samplesheet.tsv"
+
+with open(CONFIG_PATH, "r") as fh:
+    CONFIG = yaml.safe_load(fh)
+
+samples = pd.read_csv(SAMPLESHEET, sep="\t")
+
+FASTQ_DIR = PROJECT_ROOT / CONFIG["fastq_dir"]
+OUTDIR = PROJECT_ROOT / CONFIG["outdir"]
+SAMPLE_IDS = samples["sample"].tolist()
+GENOME_DIR = PROJECT_ROOT / CONFIG["genome_dir"]
+
+rule all:
+    input:
+        # QC general
+        OUTDIR / "qc" / "multiqc" / "multiqc_report.html",
+
+        # Trimming (útil como deliverable intermedio)
+        expand(OUTDIR / "trimmed" / "{sample}_R1_val_1.fq.gz", sample=SAMPLE_IDS),
+        expand(OUTDIR / "trimmed" / "{sample}_R2_val_2.fq.gz", sample=SAMPLE_IDS),
+
+        # Alineamiento (paired-end real)
+        expand(OUTDIR / "alignment" / "{sample}_pe.bam", sample=SAMPLE_IDS),
+        expand(OUTDIR / "alignment" / "{sample}_PE_report.txt", sample=SAMPLE_IDS),
+
+        # Deduplicación
+        expand(OUTDIR / "deduplicated" / "{sample}_pe.deduplicated.bam", sample=SAMPLE_IDS),
+        expand(OUTDIR / "deduplicated" / "{sample}_pe.deduplication_report.txt", sample=SAMPLE_IDS),
+
+        # Methylation extraction (lo esencial)
+        expand(OUTDIR / "methylation" / "{sample}_pe.deduplicated.bismark.cov.gz", sample=SAMPLE_IDS),
+        expand(OUTDIR / "methylation" / "{sample}_pe.deduplicated.M-bias.txt", sample=SAMPLE_IDS),
+
+        # CpG filtering (si añades rule filter_cpg_cov)
+        expand(OUTDIR / "methylation" / "{sample}_CpG_cov{mincov}.tsv.gz",
+               sample=SAMPLE_IDS,
+               mincov=[int(CONFIG.get("min_cpg_cov", 5))]),
+rule fastqc:
+    input:
+        r1=lambda wc: str(FASTQ_DIR / samples.set_index("sample").loc[wc.sample, "r1"]),
+        r2=lambda wc: str(FASTQ_DIR / samples.set_index("sample").loc[wc.sample, "r2"]),
+    output:
+        html1=OUTDIR / "qc" / "fastqc" / "{sample}_R1_fastqc.html",
+        html2=OUTDIR / "qc" / "fastqc" / "{sample}_R2_fastqc.html",
+        zip1=OUTDIR / "qc" / "fastqc" / "{sample}_R1_fastqc.zip",
+        zip2=OUTDIR / "qc" / "fastqc" / "{sample}_R2_fastqc.zip",
+    threads: int(CONFIG.get("fastqc_threads", 2))
+    log:
+        OUTDIR / "logs" / "fastqc" / "{sample}.log"
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/qc/fastqc {OUTDIR}/logs/fastqc
+        fastqc -t {threads} -o {OUTDIR}/qc/fastqc {input.r1} {input.r2} > {log} 2>&1
+        """
+rule trim_galore:
+    input:
+        r1=lambda wc: str(FASTQ_DIR / samples.set_index("sample").loc[wc.sample, "r1"]),
+        r2=lambda wc: str(FASTQ_DIR / samples.set_index("sample").loc[wc.sample, "r2"]),
+    output:
+        r1_trim=OUTDIR / "trimmed" / "{sample}_R1_val_1.fq.gz",
+        r2_trim=OUTDIR / "trimmed" / "{sample}_R2_val_2.fq.gz",
+    log:
+        OUTDIR / "logs" / "trim_galore" / "{sample}.log"
+    threads: 2
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/trimmed {OUTDIR}/logs/trim_galore
+
+        trim_galore \
+            --paired \
+            --illumina \
+            --quality 20 \
+            --length 20 \
+            --fastqc \
+            --cores {threads} \
+            -o {OUTDIR}/trimmed \
+            {input.r1} {input.r2} > {log} 2>&1
+        """
+rule bismark_align:
+    input:
+        r1=OUTDIR / "trimmed" / "{sample}_R1_val_1.fq.gz",
+        r2=OUTDIR / "trimmed" / "{sample}_R2_val_2.fq.gz",
+    output:
+        bam=OUTDIR / "alignment" / "{sample}_pe.bam",
+        report=OUTDIR / "alignment" / "{sample}_PE_report.txt",
+    log:
+        OUTDIR / "logs" / "bismark_align" / "{sample}.log"
+    threads: int(CONFIG.get("bismark_threads", 4))
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/alignment {OUTDIR}/logs/bismark_align
+
+        bismark \
+          --genome {GENOME_DIR} \
+          --bowtie2 \
+          -p {threads} \
+          --ambiguous \
+          --unmapped \
+          --basename {wildcards.sample} \
+          -o {OUTDIR}/alignment \
+          -1 {input.r1} \
+          -2 {input.r2} \
+          > {log} 2>&1
+
+        test -s {output.bam}
+        test -s {output.report}
+        """
+
+rule bismark_dedup:
+    input:
+        bam=OUTDIR / "alignment" / "{sample}_pe.bam",
+    output:
+        bam=OUTDIR / "deduplicated" / "{sample}_pe.deduplicated.bam",
+        report=OUTDIR / "deduplicated" / "{sample}_pe.deduplication_report.txt",
+    log:
+        OUTDIR / "logs" / "dedup" / "{sample}.log"
+    threads: int(CONFIG.get("dedup_threads", 2))
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/deduplicated {OUTDIR}/logs/dedup
+
+        deduplicate_bismark \
+          --paired \
+          --bam \
+          {input.bam} \
+          --output_dir {OUTDIR}/deduplicated \
+          > {log} 2>&1
+
+        # deduplicate_bismark crea por defecto: <input>.deduplicated.bam y un report
+        test -s {output.bam}
+        test -s {output.report}
+        """
+rule methylation_extract:
+    input:
+        bam=OUTDIR / "deduplicated" / "{sample}_pe.deduplicated.bam",
+    output:
+        cov=OUTDIR / "methylation" / "{sample}_pe.deduplicated.bismark.cov.gz",
+        mbias=OUTDIR / "methylation" / "{sample}_pe.deduplicated.M-bias.txt",
+    log:
+        OUTDIR / "logs" / "methyl_extract" / "{sample}.log"
+    threads: int(CONFIG.get("extract_threads", 4))
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/methylation {OUTDIR}/logs/methyl_extract
+
+        bismark_methylation_extractor \
+          --bedGraph \
+          --gzip \
+          --comprehensive \
+          --merge_non_CpG \
+          --cytosine_report \
+          --multicore {threads} \
+          --genome_folder {GENOME_DIR} \
+          -o {OUTDIR}/methylation \
+          {input.bam} \
+          > {log} 2>&1
+
+        test -s {output.cov}
+        test -s {output.mbias}
+        """
+rule filter_cpg_cov:
+    input:
+        cov=OUTDIR / "methylation" / "{sample}_pe.deduplicated.bismark.cov.gz",
+    output:
+        covf=OUTDIR / "methylation" / "{sample}_CpG_cov{mincov}.tsv.gz"
+    shell:
+        r"""
+        zcat {input.cov} | awk -v m={wildcards.mincov} '{{cov=$5+$6; if(cov>=m) print}}' | gzip > {output.covf}
+        """
+
+rule multiqc:
+    input:
+        expand(OUTDIR / "qc" / "fastqc" / "{sample}_R1_fastqc.zip", sample=SAMPLE_IDS),
+        expand(OUTDIR / "qc" / "fastqc" / "{sample}_R2_fastqc.zip", sample=SAMPLE_IDS),
+    output:
+        OUTDIR / "qc" / "multiqc" / "multiqc_report.html"
+    log:
+        OUTDIR / "logs" / "multiqc.log"
+    shell:
+        r"""
+        mkdir -p {OUTDIR}/qc/multiqc {OUTDIR}/logs
+        multiqc {OUTDIR}/qc -o {OUTDIR}/qc/multiqc > {log} 2>&1
+        """
+

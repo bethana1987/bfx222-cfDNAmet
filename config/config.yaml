@@ -1,0 +1,17 @@
+# Directorio con FASTQ (relativo al root del proyecto)
+fastq_dir: "data/fastq"
+
+# Directorio de resultados (relativo al root del proyecto)
+outdir: "results"
+
+# Recursos
+fastqc_threads: 2
+
+# MultiQC
+multiqc_outdir: "results/qc/multiqc"
+
+genome_dir: "resources/genome/GRCh38"
+bismark_threads: 4
+dedup_threads: 2
+extract_threads: 4
+min_cpg_cov: 5

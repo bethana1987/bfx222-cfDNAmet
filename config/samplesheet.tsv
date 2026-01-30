@@ -1,0 +1,2 @@
+sample	mode	batch	condition	r1	r2
+S1	wgbs	B1	control	S1_R1.fastq.gz	S1_R2.fastq.gz
